@@ -120,15 +120,30 @@ try {
     $assert(str_contains((string) file_get_contents(BASE_PATH . '/storage' . $pdfPath), 'FACTURA STORNO'), 'PDF-ul nu identifică vizibil documentul ca storno.');
 
     $ubl = (new EInvoiceUblService())->generate($stornoId);
-    $assert($ubl['standard'] === 'CN' && ($ubl['validation_standard'] ?? '') === 'FCN' && str_contains($ubl['xml'], '<CreditNote'), 'Storno nu este generat ca UBL CreditNote pentru standardul ANAF CN/FCN.');
-    $assert(str_contains($ubl['xml'], '<cbc:CreditNoteTypeCode>381</cbc:CreditNoteTypeCode>'), 'Codul fiscal 381 lipsește din CreditNote.');
-    $assert(!str_contains($ubl['xml'], '<cbc:DocumentTypeCode>'), 'CreditNote nu trebuie să includă DocumentTypeCode în referința facturii inițiale.');
-    $assert(str_contains($ubl['xml'], $originalNumber) && str_contains($ubl['xml'], '<cbc:CreditedQuantity unitCode="C62">2</cbc:CreditedQuantity>'), 'XML-ul nu referă factura inițială sau cantitatea creditată.');
+    $assert($ubl['standard'] === 'UBL' && $ubl['validation_standard'] === 'FACT1', 'Standard ANAF incorect pentru storno.');
+    $xml = new DOMDocument();
+    $assert($xml->loadXML($ubl['xml']) && $xml->documentElement->localName === 'Invoice', 'Storno trebuie să fie o factură UBL.');
+    $xpath = new DOMXPath($xml);
+    foreach ([
+        'cbc:InvoiceTypeCode' => '380',
+        'cac:BillingReference/cac:InvoiceDocumentReference/cbc:ID' => $originalNumber,
+        'cac:InvoiceLine/cbc:InvoicedQuantity' => '-2',
+        'cac:InvoiceLine/cbc:LineExtensionAmount' => '-100.00',
+        'cac:TaxTotal/cbc:TaxAmount' => '-21.00',
+        'cac:TaxTotal/cac:TaxSubtotal/cbc:TaxableAmount' => '-100.00',
+        'cac:LegalMonetaryTotal/cbc:PayableAmount' => '-121.00',
+    ] as $path => $expected) {
+        $assert($xpath->evaluate("string(/*/$path)") === $expected, "Valoare storno incorectă la $path.");
+    }
+    $price = $xpath->evaluate('number(/*/cac:InvoiceLine/cac:Price/cbc:PriceAmount)');
+    $base = $xpath->evaluate('string(/*/cac:InvoiceLine/cac:Price/cbc:BaseQuantity)');
+    $baseQuantity = $base === '' ? 1.0 : (float) $base;
+    $assert($baseQuantity > 0 && $price / $baseQuantity === 50.0, 'Prețul unitar storno trebuie să rămână pozitiv.');
 
     $bundle = (new InvoiceAccountingExportService())->exportPeriod('2004-06-15', '2004-06-15');
     $entries = $zipEntries($bundle['binary']);
     $xmlName = 'e-factura/' . $ubl['filename'];
-    $assert(isset($entries[$xmlName]) && str_contains($entries[$xmlName], '<CreditNote'), 'Pachetul contabil nu include XML-ul storno CreditNote.');
+    $assert(($entries[$xmlName] ?? null) === $ubl['xml'], 'Pachetul contabil nu include XML-ul storno 380.');
     $temp = tempnam(sys_get_temp_dir(), 'mb-storno-xlsx-');
     file_put_contents($temp, $entries[$bundle['xlsx_filename']]);
     $sheet = (new XlsxService())->import($temp);

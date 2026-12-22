@@ -45,8 +45,10 @@ final class EInvoiceUblService
             throw new RuntimeException('Numele cumpărătorului lipsește.');
         }
 
-        $isCreditNote = in_array((string) $invoice['document_type'], ['storno', 'credit_note'], true);
-        if ($isCreditNote && empty($invoice['parent_number'])) {
+        $isStorno = $invoice['document_type'] === 'storno';
+        $isCreditNote = $invoice['document_type'] === 'credit_note';
+        $isCorrection = $isStorno || $isCreditNote;
+        if ($isCorrection && empty($invoice['parent_number'])) {
             throw new RuntimeException('Documentul de corecție nu are factura inițială asociată.');
         }
         $currency = (string) ($invoice['currency'] ?: 'RON');
@@ -82,7 +84,7 @@ final class EInvoiceUblService
         $this->cbc($dom, $root, $isCreditNote ? 'CreditNoteTypeCode' : 'InvoiceTypeCode', $isCreditNote ? '381' : '380');
         $this->cbc($dom, $root, 'DocumentCurrencyCode', $currency);
 
-        if ($isCreditNote) {
+        if ($isCorrection) {
             $reference = $this->cac($dom, $root, 'BillingReference');
             $documentReference = $this->cac($dom, $reference, 'InvoiceDocumentReference');
             $this->cbc($dom, $documentReference, 'ID', (string) $invoice['parent_number']);
@@ -107,7 +109,15 @@ final class EInvoiceUblService
         $discount = abs((int) $invoice['discount_minor']);
         $vat = abs((int) $invoice['vat_minor']);
         $grandTotal = abs((int) $invoice['grand_total_minor']);
-        if ($discount > 0) {
+        // Reconcile magnitudes first. A 380 reversal negates quantities and
+        // amounts, while PriceAmount and BaseQuantity stay positive.
+        $sign = $isStorno ? -1 : 1;
+        $taxBase = $sign * max(0, $subtotal - $discount);
+        $subtotal *= $sign;
+        $discount *= $sign;
+        $vat *= $sign;
+        $grandTotal *= $sign;
+        if ($discount !== 0) {
             $allowance = $this->cac($dom, $root, 'AllowanceCharge');
             $this->cbc($dom, $allowance, 'ChargeIndicator', 'false');
             $this->cbc($dom, $allowance, 'AllowanceChargeReason', 'Reducere comercială');
@@ -120,7 +130,6 @@ final class EInvoiceUblService
         $tax = $this->cac($dom, $root, 'TaxTotal');
         $this->amountNode($dom, $tax, 'TaxAmount', $vat, $currency);
         $taxSubtotal = $this->cac($dom, $tax, 'TaxSubtotal');
-        $taxBase = max(0, $subtotal - $discount);
         $this->amountNode($dom, $taxSubtotal, 'TaxableAmount', $taxBase, $currency);
         $this->amountNode($dom, $taxSubtotal, 'TaxAmount', $vat, $currency);
         $taxCategory = $this->cac($dom, $taxSubtotal, 'TaxCategory');
@@ -130,7 +139,7 @@ final class EInvoiceUblService
         $this->amountNode($dom, $total, 'LineExtensionAmount', $subtotal, $currency);
         $this->amountNode($dom, $total, 'TaxExclusiveAmount', $taxBase, $currency);
         $this->amountNode($dom, $total, 'TaxInclusiveAmount', $grandTotal, $currency);
-        if ($discount > 0) {
+        if ($discount !== 0) {
             $this->amountNode($dom, $total, 'AllowanceTotalAmount', $discount, $currency);
         }
         $this->amountNode($dom, $total, 'PayableAmount', $grandTotal, $currency);
@@ -142,10 +151,10 @@ final class EInvoiceUblService
                 $dom,
                 $line,
                 $isCreditNote ? 'CreditedQuantity' : 'InvoicedQuantity',
-                $this->decimal(abs((float) $item['quantity']), 3)
+                $this->decimal($sign * abs((float) $item['quantity']), 3)
             );
             $quantity->setAttribute('unitCode', 'C62');
-            $this->amountNode($dom, $line, 'LineExtensionAmount', abs((int) $item['total_minor']), $currency);
+            $this->amountNode($dom, $line, 'LineExtensionAmount', $sign * abs((int) $item['total_minor']), $currency);
             $product = $this->cac($dom, $line, 'Item');
             $this->cbc($dom, $product, 'Name', (string) $item['name']);
             if (trim((string) $item['sku']) !== '') {
@@ -159,7 +168,7 @@ final class EInvoiceUblService
         }
 
         return [
-            'filename' => ($isCreditNote ? 'RO-eFactura-Storno-' : 'RO-eFactura-') . $invoice['number'] . '.xml',
+            'filename' => ($isCorrection ? 'RO-eFactura-Storno-' : 'RO-eFactura-') . $invoice['number'] . '.xml',
             'xml' => $dom->saveXML(),
             // ANAF uses a different upload standard for UBL CreditNote documents.
             // Sending a CreditNote as UBL makes ANAF validate it against the
